@@ -15,15 +15,16 @@ from pathlib import Path
 ALL_TYPES = ["AIR", "ARTILLERY", "URBAN_FIGHTS", "CHEMICAL", "NUCLEAR"]
 
 DEFAULT_TPL_RED = (
-    "🔴 <b>{type}</b>\n"
+    "🔴 <b>Червоний рівень тривоги</b>\n"
+    "🚀 Ракетна небезпека\n"
     "📍 {region}\n"
     "🕒 {time}\n\n"
-    "Прямуйте в укриття!"
+    "Негайно прямуйте в укриття!"
 )
 DEFAULT_TPL_YELLOW = (
-    "🟡 <b>Тривога в частині району</b>\n"
+    "🟡 <b>Жовтий рівень тривоги</b>\n"
+    "🛸 Загроза ударних БпЛА\n"
     "📍 {region}\n"
-    "Тип: {type}\n"
     "🕒 {time}\n\n"
     "Будьте уважні та готові до укриття."
 )
@@ -45,7 +46,7 @@ class Settings:
     notify_red: bool = True
     notify_yellow: bool = True
     notify_clear: bool = True
-    alert_types: list[str] = field(default_factory=lambda: list(ALL_TYPES))
+    alert_types: list[str] = field(default_factory=lambda: ["AIR"])
     tpl_red: str = DEFAULT_TPL_RED
     tpl_yellow: str = DEFAULT_TPL_YELLOW
     tpl_clear: str = DEFAULT_TPL_CLEAR
@@ -87,29 +88,45 @@ from typing import Any, Iterable, Iterator
 
 import aiohttp
 
-BASE_URL = "https://api.ukrainealarm.com/api/v3"
+SIREN_URL = "https://siren.pp.ua/api/v3"          # публичное зеркало, ключ не нужен
+OFFICIAL_URL = "https://api.ukrainealarm.com/api/v3"  # официальный API, нужен ключ
 
 RED, YELLOW, NONE = "red", "yellow", "none"
 
 
 class AlarmClient:
-    def __init__(self, api_key: str, session: aiohttp.ClientSession):
-        self._headers = {"Authorization": api_key}
+    def __init__(self, session: aiohttp.ClientSession, api_key: str = ""):
         self._session = session
+        self._base = OFFICIAL_URL if api_key else SIREN_URL
+        self.source = "api.ukrainealarm.com (ключ)" if api_key else "siren.pp.ua (без ключа)"
+        self._headers = {"User-Agent": "alertbot/1.0 (telegram channel notifications)"}
+        if api_key:
+            self._headers["Authorization"] = api_key
 
     async def _get(self, path: str) -> Any:
         async with self._session.get(
-            f"{BASE_URL}{path}",
+            f"{self._base}{path}",
             headers=self._headers,
             timeout=aiohttp.ClientTimeout(total=20),
         ) as resp:
-            if resp.status == 401:
-                raise RuntimeError("Ukraine Alarm: неверный API-ключ (401)")
+            if resp.status in (401, 403):
+                raise RuntimeError(f"Источник данных отказал в доступе ({resp.status})")
             resp.raise_for_status()
             return await resp.json()
 
     async def regions(self) -> Any:
-        return await self._get("/regions")
+        root = await self._get("/regions")
+        if any(n.get("regionType") == "District" for n in _walk(root)):
+            return root
+        # в корне только области — докачиваем районы каждой области (один раз)
+        details = []
+        for st in list(_walk(root)):
+            if st.get("regionType") == "State":
+                try:
+                    details.append(await self._get(f"/regions/{st['regionId']}"))
+                except Exception:  # noqa: BLE001
+                    continue
+        return {"root": root, "details": details}
 
     async def region_alerts(self, region_id: str) -> Any:
         return await self._get(f"/alerts/{region_id}")
@@ -178,47 +195,63 @@ class Level:
     level: str                      # red | yellow | none
     types: tuple[str, ...] = ()
     last_update: str = ""
+    reason: str = ""
 
 
-def _iter_alerts(payload: Any) -> Iterable[dict]:
-    items = payload if isinstance(payload, list) else [payload]
-    for item in items:
-        if isinstance(item, dict):
-            yield from item.get("activeAlerts") or []
+def _items(payload: Any) -> list[dict]:
+    if isinstance(payload, list):
+        return [i for i in payload if isinstance(i, dict)]
+    return [payload] if isinstance(payload, dict) else []
 
 
-def compute_level(
-    payload: Any,
-    region_id: str,
-    community_ids: Iterable[str],
-    allowed_types: Iterable[str],
-) -> Level:
+def _levels(raw: Any) -> list[tuple[str, str]]:
+    """activeAlertLevels -> [(red|yellow, причина)]"""
+    out: list[tuple[str, str]] = []
+    for it in raw or []:
+        if isinstance(it, dict):
+            lv = str(it.get("alertLevel") or it.get("level") or "").strip().lower()
+            reason = str(it.get("reason") or "").strip()
+        else:
+            lv, reason = str(it).strip().lower(), ""
+        if lv in (RED, YELLOW):
+            out.append((lv, reason))
+    return out
+
+
+def compute_level(payload: Any, allowed_types: Iterable[str]) -> Level:
     """
-    🔴 красный  — тревога объявлена на весь район (или на всю область).
-    🟡 жёлтый   — тревога только в части района (в отдельных громадах).
+    Уровень берётся из самого API (поле activeAlertLevels):
+    🟡 жёлтый — менее опасный уровень (по официальной системе: угроза БпЛА),
+    🔴 красный — более опасный (ракетная/баллистическая угроза).
+    Если тревога активна, а уровень API не указал, считаем её красной (лучше перестраховаться).
+    Если активны оба уровня, итог красный.
     """
     allowed = set(allowed_types)
-    communities = {str(c) for c in community_ids}
-    red: list[dict] = []
-    yellow: list[dict] = []
-    for a in _iter_alerts(payload):
-        if a.get("type") not in allowed:
-            continue
-        rid = str(a.get("regionId"))
-        if rid == str(region_id) or a.get("regionType") == "State":
-            red.append(a)
-        elif rid in communities:
-            yellow.append(a)
+    reds: list[tuple[dict, str]] = []
+    yellows: list[tuple[dict, str]] = []
+    for item in _items(payload):
+        region_levels = _levels(item.get("activeAlertLevels"))
+        for a in item.get("activeAlerts") or []:
+            if a.get("type") not in allowed:
+                continue
+            lv = _levels(a.get("activeAlertLevels")) or (region_levels if a.get("type") == "AIR" else [])
+            names = {l for l, _ in lv}
+            if RED in names or not names:
+                reds.append((a, "; ".join(dict.fromkeys(r for l, r in lv if l == RED and r))))
+            else:
+                yellows.append((a, "; ".join(dict.fromkeys(r for l, r in lv if r))))
 
-    def pack(level: str, alerts: list[dict]) -> Level:
+    def pack(level: str, rows: list[tuple[dict, str]]) -> Level:
+        alerts = [a for a, _ in rows]
         types = tuple(sorted({a["type"] for a in alerts}))
         upd = max((str(a.get("lastUpdate", "")) for a in alerts), default="")
-        return Level(level, types, upd)
+        reason = "; ".join(dict.fromkeys(r for _, r in rows if r))
+        return Level(level, types, upd, reason)
 
-    if red:
-        return pack(RED, red)
-    if yellow:
-        return pack(YELLOW, yellow)
+    if reds:
+        return pack(RED, reds)
+    if yellows:
+        return pack(YELLOW, yellows)
     return Level(NONE)
 
 
@@ -246,13 +279,14 @@ class _Safe(dict):
         return "{" + key + "}"
 
 
-def build_context(region: str, level: str, types: tuple[str, ...], now: datetime | None = None) -> dict:
+def build_context(region: str, level: str, types: tuple[str, ...], reason: str = "", now: datetime | None = None) -> dict:
     now = now or datetime.now(ZoneInfo("Europe/Kyiv"))
     type_text = ", ".join(TYPE_NAMES.get(t, t) for t in types) or TYPE_NAMES["AIR"]
     return {
         "region": html.escape(region),
         "type": html.escape(type_text),
         "level": LEVEL_NAMES.get(level, level),
+        "reason": html.escape(reason),
         "emoji": LEVEL_EMOJI.get(level, ""),
         "time": now.strftime("%H:%M"),
         "date": now.strftime("%d.%m.%Y"),
@@ -315,7 +349,7 @@ class Watcher:
     async def current(self) -> Level:
         s = self.store.s
         payload = await self.fetch(s.region_id)
-        return compute_level(payload, s.region_id, s.community_ids, s.alert_types)
+        return compute_level(payload, s.alert_types)
 
     # ----- один цикл -----
     async def tick(self) -> str | None:
@@ -338,7 +372,7 @@ class Watcher:
 
         enabled = {RED: s.notify_red, YELLOW: s.notify_yellow, NONE: s.notify_clear}[lvl.level]
         if enabled and s.channel:
-            await self.send(s.channel, self.format(lvl.level, lvl.types))
+            await self.send(s.channel, self.format(lvl.level, lvl.types, lvl.reason))
         elif enabled:
             log.warning("Канал не задан (/setchannel), сообщение пропущено")
             return None   # уровень не фиксируем, отправим как только появится канал
@@ -347,10 +381,10 @@ class Watcher:
         self.store.save()
         return lvl.level if enabled else None
 
-    def format(self, level: str, types: tuple[str, ...]) -> str:
+    def format(self, level: str, types: tuple[str, ...], reason: str = "") -> str:
         s = self.store.s
         tpl = {RED: s.tpl_red, YELLOW: s.tpl_yellow, NONE: s.tpl_clear}[level]
-        return render(tpl, build_context(s.region_name or s.region_query, level, types))
+        return render(tpl, build_context(s.region_name or s.region_query, level, types, reason))
 
     async def run(self) -> None:
         backoff = 0
@@ -396,7 +430,8 @@ HELP = """<b>Команды (только админам)</b>
 /resettemplates — вернуть шаблоны по умолчанию
 
 <b>Подстановки в шаблонах:</b>
-{region} {type} {level} {emoji} {time} {date}
+{region} {type} {level} {emoji} {time} {date} {reason}
+({reason} — пояснение от сервиса, если есть)
 Можно использовать HTML: &lt;b&gt;жирный&lt;/b&gt;, &lt;i&gt;курсив&lt;/i&gt;.
 Новая строка: просто перенос строки в сообщении."""
 
@@ -467,7 +502,7 @@ async def cmd_check(message: Message, watcher: Watcher):
         await message.answer(f"Ошибка запроса к API: {e}")
         return
     names = {RED: "🔴 красный", YELLOW: "🟡 жёлтый", NONE: "🟢 тревоги нет"}
-    extra = f" ({', '.join(lvl.types)})" if lvl.types else ""
+    extra = f" ({', '.join(lvl.types)}{': ' + lvl.reason if lvl.reason else ''})" if lvl.types else ""
     await message.answer(f"Сейчас по API: {names[lvl.level]}{extra}")
 
 
@@ -640,8 +675,8 @@ async def amain() -> None:
 
     token = os.environ.get("BOT_TOKEN", "").strip()
     api_key = os.environ.get("UKRAINEALARM_API_KEY", "").strip()
-    if not token or not api_key:
-        raise SystemExit("Заполните BOT_TOKEN и UKRAINEALARM_API_KEY в .env")
+    if not token:
+        raise SystemExit("Заполните BOT_TOKEN")
     admin_ids = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
     if not admin_ids:
         log.warning("ADMIN_IDS пуст: команды управления никому не доступны. Напишите боту /id и добавьте свой ID.")
@@ -650,7 +685,8 @@ async def amain() -> None:
     bot = Bot(token)
 
     async with aiohttp.ClientSession() as session:
-        client = AlarmClient(api_key, session)
+        client = AlarmClient(session, api_key)
+        log.info("Источник данных: %s", client.source)
 
         async def send(channel: str, text: str) -> None:
             try:
