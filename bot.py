@@ -4,35 +4,80 @@ from __future__ import annotations
 
 
 # ============ settings ============
-"""Настройки бота. Хранятся в JSON-файле и меняются командами из Телеграма."""
+"""Настройки бота. Хранятся в JSON-файле и меняются кнопками в Телеграме."""
 
+import copy
 import json
 import os
 import tempfile
 from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 
-ALL_TYPES = ["AIR", "ARTILLERY", "URBAN_FIGHTS", "CHEMICAL", "NUCLEAR"]
+LEVEL_KEYS = ("red", "yellow", "none")   # none = отбой
 
-DEFAULT_TPL_RED = (
-    "🔴 <b>Червоний рівень тривоги</b>\n"
-    "🚀 Ракетна небезпека\n"
-    "📍 {region}\n"
-    "🕒 {time}\n\n"
-    "Негайно прямуйте в укриття!"
-)
-DEFAULT_TPL_YELLOW = (
-    "🟡 <b>Жовтий рівень тривоги</b>\n"
-    "🛸 Загроза ударних БпЛА\n"
-    "📍 {region}\n"
-    "🕒 {time}\n\n"
-    "Будьте уважні та готові до укриття."
-)
-DEFAULT_TPL_CLEAR = (
-    "🟢 <b>Відбій тривоги</b>\n"
-    "📍 {region}\n"
-    "🕒 {time}"
-)
+
+def _lvl(text: str, title_fmt: str = "b", body_fmt: str = "none", upper: bool = False) -> dict:
+    return {"text": text, "title_fmt": title_fmt, "body_fmt": body_fmt, "upper": upper}
+
+
+# Готовые дизайны. Первая строка текста = заголовок.
+DESIGNS: dict[str, dict] = {
+    "classic": {
+        "name": "Класичний",
+        "levels": {
+            "red": _lvl("🔴 Червоний рівень тривоги\n🚀 Ракетна небезпека\n📍 {region}\n🕒 {time}\n\nНегайно прямуйте в укриття!"),
+            "yellow": _lvl("🟡 Жовтий рівень тривоги\n🛸 Загроза ударних БпЛА\n📍 {region}\n🕒 {time}\n\nБудьте уважні та готові до укриття."),
+            "none": _lvl("🟢 Відбій тривоги\n📍 {region}\n🕒 {time}"),
+        },
+    },
+    "strict": {
+        "name": "Строгий",
+        "levels": {
+            "red": _lvl("🔴 Повітряна тривога — червоний рівень\n{region}\nЧас: {time}\nРакетна небезпека. Негайно в укриття.", "b", "quote", True),
+            "yellow": _lvl("🟡 Повітряна тривога — жовтий рівень\n{region}\nЧас: {time}\nЗагроза ударних БпЛА. Будьте готові до укриття.", "b", "quote", True),
+            "none": _lvl("🟢 Відбій повітряної тривоги\n{region}\nЧас: {time}", "b", "quote", True),
+        },
+    },
+    "bright": {
+        "name": "Яскравий",
+        "levels": {
+            "red": _lvl("🚨🚨🚨 ТРИВОГА 🚨🚨🚨\n🔴 Червоний рівень\n🚀 Ракетна небезпека\n📍 {region}\n⏰ {time}\n\n⚠️ Негайно в укриття! ⚠️", "b", "i", True),
+            "yellow": _lvl("⚠️⚠️⚠️ УВАГА ⚠️⚠️⚠️\n🟡 Жовтий рівень\n🛸 Загроза БпЛА\n📍 {region}\n⏰ {time}\n\nГотові до укриття!", "b", "i", True),
+            "none": _lvl("✅✅✅ ВІДБІЙ ✅✅✅\n📍 {region}\n⏰ {time}\n\nБережіть себе 💙💛", "b", "i", True),
+        },
+    },
+    "minimal": {
+        "name": "Мінімалістичний",
+        "levels": {
+            "red": _lvl("🔴 {region}: червоний рівень, {time}"),
+            "yellow": _lvl("🟡 {region}: жовтий рівень, {time}"),
+            "none": _lvl("🟢 {region}: відбій, {time}"),
+        },
+    },
+}
+
+
+def default_levels() -> dict[str, dict]:
+    out: dict[str, dict] = {}
+    for key, cfg in DESIGNS["classic"]["levels"].items():
+        out[key] = {**copy.deepcopy(cfg), "photo": "", "enabled": True}
+    return out
+
+
+def default_map() -> dict:
+    return {
+        "button_on": True,
+        "button_text": "🗺 Карта тривог",
+        "button_url": "https://alerts.in.ua/",
+        "image_url": "",
+        "image_levels": {"red": True, "yellow": True, "none": False},
+    }
+
+
+MAP_SITES = {
+    "alerts": ("alerts.in.ua", "https://alerts.in.ua/"),
+    "ua": ("map.ukrainealarm.com", "https://map.ukrainealarm.com/"),
+}
 
 
 @dataclass
@@ -43,14 +88,12 @@ class Settings:
     region_name: str = ""
     community_ids: list[str] = field(default_factory=list)
     poll_interval: int = 20                 # секунд
-    notify_red: bool = True
-    notify_yellow: bool = True
-    notify_clear: bool = True
     alert_types: list[str] = field(default_factory=lambda: ["AIR"])
-    tpl_red: str = DEFAULT_TPL_RED
-    tpl_yellow: str = DEFAULT_TPL_YELLOW
-    tpl_clear: str = DEFAULT_TPL_CLEAR
+    levels: dict = field(default_factory=default_levels)
     last_level: str = "none"                # none | yellow | red
+    map: dict = field(default_factory=default_map)
+    managers: list[int] = field(default_factory=list)       # помощники (выдаёт владелец)
+    manager_names: dict = field(default_factory=dict)       # id -> имя, для списка
 
 
 class SettingsStore:
@@ -68,7 +111,15 @@ class SettingsStore:
             return
         known = {f.name for f in fields(Settings)}
         for k, v in raw.items():
-            if k in known:
+            if k not in known:
+                continue
+            if k == "levels" and isinstance(v, dict):
+                for lk, lv in v.items():
+                    if lk in self.s.levels and isinstance(lv, dict):
+                        self.s.levels[lk].update(lv)
+            elif k == "map" and isinstance(v, dict):
+                self.s.map.update(v)
+            else:
                 setattr(self.s, k, v)
 
     def save(self) -> None:
@@ -256,12 +307,18 @@ def compute_level(payload: Any, allowed_types: Iterable[str]) -> Level:
 
 
 # ============ messages ============
-"""Оформление сообщений по шаблонам, которые настраиваются командами."""
+"""Оформление сообщений: простой текст + стиль (шрифт) -> HTML для Телеграма."""
 
 import html
+import logging
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.types import InlineKeyboardButton, InlineKeyboardMarkup
+
+
+log = logging.getLogger(__name__)
 
 TYPE_NAMES = {
     "AIR": "Повітряна тривога",
@@ -272,6 +329,7 @@ TYPE_NAMES = {
 }
 LEVEL_NAMES = {RED: "червоний", YELLOW: "жовтий", "none": "відбій"}
 LEVEL_EMOJI = {RED: "🔴", YELLOW: "🟡", "none": "🟢"}
+FMT_TAGS = {"b", "i", "u", "code"}
 
 
 class _Safe(dict):
@@ -281,24 +339,76 @@ class _Safe(dict):
 
 def build_context(region: str, level: str, types: tuple[str, ...], reason: str = "", now: datetime | None = None) -> dict:
     now = now or datetime.now(ZoneInfo("Europe/Kyiv"))
-    type_text = ", ".join(TYPE_NAMES.get(t, t) for t in types) or TYPE_NAMES["AIR"]
     return {
-        "region": html.escape(region),
-        "type": html.escape(type_text),
+        "region": region,
+        "type": ", ".join(TYPE_NAMES.get(t, t) for t in types) or TYPE_NAMES["AIR"],
         "level": LEVEL_NAMES.get(level, level),
-        "reason": html.escape(reason),
+        "reason": reason,
         "emoji": LEVEL_EMOJI.get(level, ""),
         "time": now.strftime("%H:%M"),
         "date": now.strftime("%d.%m.%Y"),
     }
 
 
-def render(template: str, ctx: dict) -> str:
-    text = template.replace("\\n", "\n")
+def render_level(cfg: dict, ctx: dict) -> str:
+    """cfg: {text, title_fmt, body_fmt, upper}. Возвращает HTML."""
+    text = cfg.get("text", "").replace("\\n", "\n")
     try:
-        return text.format_map(_Safe(ctx))
+        text = text.format_map(_Safe(ctx))
     except (ValueError, AttributeError, IndexError, KeyError):
-        return text
+        pass
+    first, _, rest = text.partition("\n")
+    title = first.upper() if cfg.get("upper") else first
+    title, rest = html.escape(title, quote=False), html.escape(rest, quote=False)
+
+    tf = cfg.get("title_fmt", "b")
+    if tf in FMT_TAGS and title.strip():
+        title = f"<{tf}>{title}</{tf}>"
+    bf = cfg.get("body_fmt", "none")
+    if rest.strip():
+        if bf == "i":
+            rest = f"<i>{rest}</i>"
+        elif bf == "quote":
+            rest = f"<blockquote>{rest}</blockquote>"
+    return title + ("\n" + rest if rest.strip() else "")
+
+
+async def send_post(bot, chat_id, text: str, photo: str = "", button: tuple[str, str] | None = None) -> None:
+    """
+    Шлёт сообщение: фото (если есть) + текст + кнопка-ссылка (если есть).
+    Если что-то не подошло (сломанная ссылка, фото, HTML) — отправляет более простой вариант.
+    """
+    markup = None
+    if button:
+        markup = InlineKeyboardMarkup(inline_keyboard=[[InlineKeyboardButton(text=button[0], url=button[1])]])
+
+    if photo:
+        try:
+            if len(text) <= 1000:
+                for mk in ([markup, None] if markup else [None]):
+                    try:
+                        await bot.send_photo(chat_id, photo, caption=text, parse_mode="HTML", reply_markup=mk)
+                        return
+                    except TelegramBadRequest as e:
+                        log.warning("Фото с подписью не ушло (%s)", e)
+                        last_exc = e
+                raise last_exc
+            await bot.send_photo(chat_id, photo)
+        except TelegramBadRequest as e:
+            log.warning("Фото не отправилось (%s), шлю только текст", e)
+
+    last = None
+    for kwargs in (
+        {"parse_mode": "HTML", "reply_markup": markup},
+        {"parse_mode": "HTML"},
+        {"parse_mode": None},
+    ):
+        try:
+            await bot.send_message(chat_id, text, **kwargs)
+            return
+        except TelegramBadRequest as e:
+            last = e
+    raise last
 
 
 # ============ watcher ============
@@ -306,13 +416,14 @@ def render(template: str, ctx: dict) -> str:
 
 import asyncio
 import logging
+import time
 from typing import Any, Awaitable, Callable
 
 
 log = logging.getLogger(__name__)
 
 Fetch = Callable[[str], Awaitable[Any]]
-Send = Callable[[str, str], Awaitable[None]]       # (channel, html_text)
+Send = Callable[..., Awaitable[None]]  # (channel, html_text, photo, button)
 LoadTree = Callable[[], Awaitable[Any]]
 
 
@@ -370,9 +481,9 @@ class Watcher:
         if lvl.level == prev:
             return None
 
-        enabled = {RED: s.notify_red, YELLOW: s.notify_yellow, NONE: s.notify_clear}[lvl.level]
+        enabled = bool(s.levels[lvl.level].get("enabled", True))
         if enabled and s.channel:
-            await self.send(s.channel, self.format(lvl.level, lvl.types, lvl.reason))
+            await self.send(s.channel, self.format(lvl.level, lvl.types, lvl.reason), self.photo(lvl.level), self.button())
         elif enabled:
             log.warning("Канал не задан (/setchannel), сообщение пропущено")
             return None   # уровень не фиксируем, отправим как только появится канал
@@ -383,8 +494,23 @@ class Watcher:
 
     def format(self, level: str, types: tuple[str, ...], reason: str = "") -> str:
         s = self.store.s
-        tpl = {RED: s.tpl_red, YELLOW: s.tpl_yellow, NONE: s.tpl_clear}[level]
-        return render(tpl, build_context(s.region_name or s.region_query, level, types, reason))
+        ctx = build_context(s.region_name or s.region_query, level, types, reason)
+        return render_level(s.levels[level], ctx)
+
+    def photo(self, level: str) -> str:
+        """Картинка карты по ссылке (если включена для этого уровня) или своё фото уровня."""
+        s = self.store.s
+        m = s.map
+        if m.get("image_url") and m.get("image_levels", {}).get(level):
+            url = m["image_url"]
+            return f"{url}{'&' if '?' in url else '?'}t={int(time.time())}"   # чтобы Телеграм не брал старую копию
+        return s.levels[level].get("photo", "")
+
+    def button(self) -> tuple[str, str] | None:
+        m = self.store.s.map
+        if m.get("button_on") and m.get("button_url"):
+            return (m.get("button_text") or "🗺 Карта тривог", m["button_url"])
+        return None
 
     async def run(self) -> None:
         backoff = 0
@@ -401,66 +527,344 @@ class Watcher:
 
 
 # ============ handlers ============
-"""Команды управления ботом (только для администраторов)."""
+"""Панель управления ботом: всё делается кнопками.
+Владельцы (ADMIN_IDS) могут всё и выдают доступ. Помощники могут настраивать, но не выдают доступ."""
 
+import copy
 import html
 
 from aiogram import F, Router
 from aiogram.exceptions import TelegramBadRequest
-from aiogram.filters import BaseFilter, Command, CommandObject
-from aiogram.types import Message
+from aiogram.filters import BaseFilter, Command
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.types import CallbackQuery, InlineKeyboardMarkup, Message
+from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 
 router = Router()
 
-HELP = """<b>Команды (только админам)</b>
+LV_ICON = {"red": "🔴", "yellow": "🟡", "none": "🟢"}
+LV_NAME = {"red": "Красный уровень", "yellow": "Жёлтый уровень", "none": "Отбой"}
+TITLE_FMTS = [("b", "Жирный"), ("i", "Курсив"), ("u", "Подчёркнутый"), ("code", "Моно"), ("none", "Обычный")]
+BODY_FMTS = [("none", "Обычный"), ("i", "Курсив"), ("quote", "Цитата")]
+INTERVALS = [10, 20, 30, 60]
+DEFAULT_REGION = "Ізмаїльський район"
+PLACEHOLDERS = "{region} — район, {time} — время, {date} — дата, {level} — уровень, {type} — тип тревоги"
 
-/status — текущие настройки и уровень
-/check — проверить тревогу прямо сейчас
-/setchannel @канал или -100… — куда слать
-/setregion Ізмаїльський район — какой район
-/setred текст — шаблон 🔴 красного уровня
-/setyellow текст — шаблон 🟡 жёлтого уровня
-/setclear текст — шаблон 🟢 отбоя
-/preview red|yellow|clear — посмотреть сообщение
-/test — отправить тест в канал
-/toggle red|yellow|clear — вкл/выкл тип уведомлений
-/types AIR,ARTILLERY — какие типы тревог слать
-/setinterval 20 — как часто опрашивать (сек, от 10)
-/resettemplates — вернуть шаблоны по умолчанию
+# запросы на доступ, ждущие решения владельца: id -> имя
+PENDING: dict[int, str] = {}
 
-<b>Подстановки в шаблонах:</b>
-{region} {type} {level} {emoji} {time} {date} {reason}
-({reason} — пояснение от сервиса, если есть)
-Можно использовать HTML: &lt;b&gt;жирный&lt;/b&gt;, &lt;i&gt;курсив&lt;/i&gt;.
-Новая строка: просто перенос строки в сообщении."""
 
-SAMPLE = {"red": (RED, ("AIR",)), "yellow": (YELLOW, ("AIR",)), "clear": (NONE, ())}
+class Form(StatesGroup):
+    text = State()
+    photo = State()
+    channel = State()
+    region = State()
+    map_url = State()
+    map_btn = State()
+    map_img = State()
+    access_add = State()
 
 
 class Admin(BaseFilter):
-    async def __call__(self, message: Message, admin_ids: set[int]) -> bool:
-        return bool(message.from_user and message.from_user.id in admin_ids)
+    """Владелец или помощник."""
+
+    async def __call__(self, event, admin_ids: set[int], store: SettingsStore) -> bool:
+        u = getattr(event, "from_user", None)
+        return bool(u and (u.id in admin_ids or u.id in store.s.managers))
 
 
-async def reply_html(message: Message, text: str) -> None:
-    try:
-        await message.answer(text, parse_mode="HTML", disable_web_page_preview=True)
-    except TelegramBadRequest:
-        await message.answer(text, parse_mode=None)
+class Owner(BaseFilter):
+    """Только владелец (ADMIN_IDS)."""
+
+    async def __call__(self, event, admin_ids: set[int]) -> bool:
+        u = getattr(event, "from_user", None)
+        return bool(u and u.id in admin_ids)
 
 
-def _on_off(v: bool) -> str:
-    return "вкл ✅" if v else "выкл ⛔"
+def esc(x) -> str:
+    return html.escape(str(x), quote=False)
 
 
-# ---------- для всех ----------
+def name_of(options, key) -> str:
+    return dict(options).get(key, key)
+
+
+def user_label(user) -> str:
+    name = " ".join(x for x in (user.first_name, user.last_name) if x) or "Без имени"
+    return f"{name} (@{user.username})" if user.username else name
+
+
+# ---------- показ экранов ----------
+
+async def show(event, text: str, kb: InlineKeyboardMarkup | None = None, fresh: bool = False) -> None:
+    """Правит текущий экран (если это нажатие кнопки) или шлёт новый."""
+    msg = event.message if isinstance(event, CallbackQuery) else event
+    if isinstance(event, CallbackQuery) and not fresh:
+        try:
+            await msg.edit_text(text, reply_markup=kb, parse_mode="HTML")
+            return
+        except TelegramBadRequest as e:
+            if "not modified" in str(e):
+                return
+    await msg.answer(text, reply_markup=kb, parse_mode="HTML")
+
+
+def sample_ctx(store: SettingsStore, level: str) -> dict:
+    s = store.s
+    return build_context(s.region_name or s.region_query, level, ("AIR",))
+
+
+# ---------- главный экран ----------
+
+def main_text(store: SettingsStore, owner: bool) -> str:
+    s = store.s
+    state = {RED: "🔴 красный", YELLOW: "🟡 жёлтый", NONE: "🟢 тревоги нет"}[s.last_level]
+    channel = f"<code>{esc(s.channel)}</code>" if s.channel else "не задан ⚠️"
+    note = "" if s.channel else "\n\n⚠️ Сначала укажите канал: кнопка «📢 Канал»."
+    return (
+        "🛡 <b>Панель бота</b>\n\n"
+        f"📢 Канал: {channel}\n"
+        f"📍 Район: {esc(s.region_name or s.region_query)}\n"
+        f"Сейчас: {state}\n"
+        f"Ваша роль: {'владелец' if owner else 'помощник'}\n\n"
+        "Нажмите, что хотите изменить." + note
+    )
+
+
+def main_kb(owner: bool) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🔴 Красный уровень", callback_data="m:red")
+    kb.button(text="🟡 Жёлтый уровень", callback_data="m:yellow")
+    kb.button(text="🟢 Отбой", callback_data="m:none")
+    kb.button(text="🎨 Готовые дизайны", callback_data="m:design")
+    kb.button(text="🗺 Карта к сообщению", callback_data="m:map")
+    kb.button(text="📢 Канал", callback_data="c:channel")
+    kb.button(text="📍 Район", callback_data="c:region")
+    kb.button(text="⚙️ Частота проверки", callback_data="m:settings")
+    kb.button(text="🔎 Проверить сейчас", callback_data="c:check")
+    rows = [1, 1, 1, 1, 1, 2, 2]
+    if owner:
+        kb.button(text="👥 Доступ (помощники)", callback_data="m:access")
+        rows.append(1)
+    kb.adjust(*rows)
+    return kb.as_markup()
+
+
+async def show_main(event, store: SettingsStore, owner: bool, fresh: bool = False, prefix: str = "") -> None:
+    await show(event, prefix + main_text(store, owner), main_kb(owner), fresh=fresh)
+
+
+# ---------- экран уровня ----------
+
+def level_text(store: SettingsStore, lv: str) -> str:
+    c = store.s.levels[lv]
+    upper = ", ЗАГЛАВНЫМИ" if c.get("upper") else ""
+    return (
+        f"{LV_ICON[lv]} <b>{LV_NAME[lv]}</b>\n\n"
+        "<b>Как будет выглядеть:</b>\n"
+        f"{render_level(c, sample_ctx(store, lv))}\n\n"
+        f"🖼 Фото: {'есть ✅' if c.get('photo') else 'нет'}\n"
+        f"🔤 Заголовок: {name_of(TITLE_FMTS, c.get('title_fmt'))}{upper}\n"
+        f"🔤 Остальной текст: {name_of(BODY_FMTS, c.get('body_fmt'))}\n"
+        f"🔔 Отправка в канал: {'вкл ✅' if c.get('enabled', True) else 'выкл ⛔'}"
+    )
+
+
+def level_kb(store: SettingsStore, lv: str) -> InlineKeyboardMarkup:
+    c = store.s.levels[lv]
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✏️ Заголовок", callback_data=f"l:{lv}:title")
+    kb.button(text="✏️ Текст под ним", callback_data=f"l:{lv}:body")
+    kb.button(text="✏️ Весь текст сразу", callback_data=f"l:{lv}:text")
+    kb.button(text="🖼 Фото", callback_data=f"l:{lv}:photo")
+    kb.button(text="🔤 Шрифт и стиль", callback_data=f"l:{lv}:fmt")
+    kb.button(text="👁 Предпросмотр", callback_data=f"l:{lv}:prev")
+    kb.button(text="📨 Тест в канал", callback_data=f"l:{lv}:test")
+    kb.button(text=("🔔 Выключить отправку" if c.get("enabled", True) else "🔕 Включить отправку"), callback_data=f"l:{lv}:toggle")
+    rows = [2, 1, 2, 2, 1]
+    if c.get("photo"):
+        kb.button(text="🗑 Убрать фото", callback_data=f"l:{lv}:delphoto")
+        rows.append(1)
+    kb.button(text="↩️ Вернуть стандартный текст", callback_data=f"l:{lv}:reset")
+    kb.button(text="⬅️ Назад", callback_data="m:main")
+    rows += [1, 1]
+    kb.adjust(*rows)
+    return kb.as_markup()
+
+
+async def show_level(event, store: SettingsStore, lv: str, fresh: bool = False) -> None:
+    await show(event, level_text(store, lv), level_kb(store, lv), fresh=fresh)
+
+
+# ---------- шрифт и стиль ----------
+
+def fmt_text(store: SettingsStore, lv: str) -> str:
+    c = store.s.levels[lv]
+    return (
+        f"🔤 <b>Шрифт и стиль — {LV_NAME[lv].lower()}</b>\n\n"
+        f"{render_level(c, sample_ctx(store, lv))}\n\n"
+        "Телеграм не позволяет менять сам шрифт, но можно выбрать начертание: жирный, курсив, подчёркнутый, моно (как печатная машинка) и цитату."
+    )
+
+
+def fmt_kb(store: SettingsStore, lv: str) -> InlineKeyboardMarkup:
+    c = store.s.levels[lv]
+    kb = InlineKeyboardBuilder()
+    for key, label in TITLE_FMTS:
+        kb.button(text=("✓ " if c.get("title_fmt") == key else "") + label, callback_data=f"f:{lv}:t:{key}")
+    for key, label in BODY_FMTS:
+        kb.button(text=("✓ " if c.get("body_fmt") == key else "") + label, callback_data=f"f:{lv}:b:{key}")
+    kb.button(text=f"ЗАГЛАВНЫЕ в заголовке: {'вкл ✅' if c.get('upper') else 'выкл'}", callback_data=f"f:{lv}:u")
+    kb.button(text="⬅️ Назад", callback_data=f"m:{lv}")
+    kb.adjust(3, 2, 3, 1, 1)
+    return kb.as_markup()
+
+
+# ---------- дизайны ----------
+
+def design_list_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for key, d in DESIGNS.items():
+        kb.button(text=f"🎨 {d['name']}", callback_data=f"d:v:{key}")
+    kb.button(text="⬅️ Назад", callback_data="m:main")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def design_view_text(store: SettingsStore, key: str) -> str:
+    d = DESIGNS[key]
+    parts = [render_level(d["levels"][lv], sample_ctx(store, lv)) for lv in LEVEL_KEYS]
+    return f"🎨 <b>{esc(d['name'])}</b>\n\n" + "\n\n— — —\n\n".join(parts) + "\n\nФото и включение/выключение не изменятся."
+
+
+def design_view_kb(key: str) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✅ Применить ко всем уровням", callback_data=f"d:a:{key}")
+    kb.button(text="⬅️ Другие дизайны", callback_data="m:design")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+# ---------- карта ----------
+
+def map_text(store: SettingsStore) -> str:
+    m = store.s.map
+    levels = ", ".join(f"{LV_ICON[k]}" for k in LEVEL_KEYS if m["image_levels"].get(k)) or "нигде"
+    return (
+        "🗺 <b>Карта к сообщению</b>\n\n"
+        f"🔗 Кнопка под сообщением: {'вкл ✅' if m['button_on'] else 'выкл'}\n"
+        f"   Подпись: {esc(m['button_text'])}\n"
+        f"   Ссылка: {esc(m['button_url'])}\n\n"
+        f"🖼 Картинка карты по ссылке: {esc(m['image_url']) if m['image_url'] else 'не задана'}\n"
+        f"   Прикрепляется: {levels}\n\n"
+        "Кнопка открывает карту тривог по нажатию. Картинку можно добавить, если у вас есть прямая ссылка на изображение живой карты (она будет обновляться при каждой отправке). "
+        "Вместо этого можно просто загрузить своё фото в настройках уровня."
+    )
+
+
+def map_kb(store: SettingsStore) -> InlineKeyboardMarkup:
+    m = store.s.map
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"🔗 Кнопка под сообщением: {'вкл ✅' if m['button_on'] else 'выкл'}", callback_data="p:btn")
+    kb.button(text=("✓ " if m["button_url"] == MAP_SITES["alerts"][1] else "") + "alerts.in.ua", callback_data="p:site:alerts")
+    kb.button(text=("✓ " if m["button_url"] == MAP_SITES["ua"][1] else "") + "map.ukrainealarm.com", callback_data="p:site:ua")
+    kb.button(text="✍️ Своя ссылка", callback_data="p:site:custom")
+    kb.button(text="✏️ Подпись на кнопке", callback_data="p:btntext")
+    kb.button(text="🖼 Картинка карты по ссылке", callback_data="p:img")
+    rows = [1, 2, 1, 1, 1]
+    if m["image_url"]:
+        kb.button(text="🗑 Убрать картинку", callback_data="p:delimg")
+        rows.append(1)
+        for lv in LEVEL_KEYS:
+            on = m["image_levels"].get(lv)
+            kb.button(text=f"{LV_ICON[lv]} {'✅' if on else '⛔'}", callback_data=f"p:il:{lv}")
+        rows.append(3)
+    kb.button(text="⬅️ Назад", callback_data="m:main")
+    rows.append(1)
+    kb.adjust(*rows)
+    return kb.as_markup()
+
+
+# ---------- доступ ----------
+
+def access_text(store: SettingsStore, admin_ids: set[int]) -> str:
+    owners = ", ".join(f"<code>{i}</code>" for i in sorted(admin_ids)) or "—"
+    mans = store.s.managers
+    lines = [
+        f"• {esc(store.s.manager_names.get(str(i), 'Помощник'))} — <code>{i}</code>" for i in mans
+    ] or ["Пока никого нет."]
+    return (
+        "👥 <b>Доступ к боту</b>\n\n"
+        f"Владельцы: {owners}\n\n"
+        "<b>Помощники:</b>\n" + "\n".join(lines) + "\n\n"
+        "Помощники могут менять тексты, фото, канал и район, но не могут выдавать доступ другим. "
+        "Человек может сам нажать «Запросить доступ» в боте, и вам придёт кнопка «Дать доступ»."
+    )
+
+
+def access_kb(store: SettingsStore) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for i in store.s.managers:
+        kb.button(text=f"🗑 Убрать: {store.s.manager_names.get(str(i), i)}", callback_data=f"a:del:{i}")
+    kb.button(text="➕ Добавить по ID", callback_data="a:add")
+    kb.button(text="⬅️ Назад", callback_data="m:main")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+# ---------- прочее ----------
+
+def cancel_kb(back: str = "m:main") -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text="❌ Отмена", callback_data=back)
+    return kb.as_markup()
+
+
+def settings_kb(store: SettingsStore) -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    for n in INTERVALS:
+        kb.button(text=("✓ " if store.s.poll_interval == n else "") + f"{n} сек", callback_data=f"s:int:{n}")
+    kb.button(text="⬅️ Назад", callback_data="m:main")
+    kb.adjust(4, 1)
+    return kb.as_markup()
+
+
+def region_kb() -> InlineKeyboardMarkup:
+    kb = InlineKeyboardBuilder()
+    kb.button(text=f"📍 {DEFAULT_REGION}", callback_data="c:regdef")
+    kb.button(text="✍️ Другой район (ввести название)", callback_data="c:regtype")
+    kb.button(text="⬅️ Назад", callback_data="m:main")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+def is_owner(event, admin_ids: set[int]) -> bool:
+    return event.from_user.id in admin_ids
+
+
+# ================= команды =================
 
 @router.message(Command("start"))
-async def cmd_start(message: Message, admin_ids: set[int]):
+async def cmd_start(message: Message, state: FSMContext, store: SettingsStore, admin_ids: set[int]):
+    await state.clear()
     uid = message.from_user.id
-    note = "Вы администратор. /help — список команд." if uid in admin_ids else "Этот бот управляется администратором."
-    await message.answer(f"Привет! Ваш Telegram ID: {uid}\n{note}")
+    if uid in admin_ids or uid in store.s.managers:
+        await show_main(message, store, uid in admin_ids, fresh=True)
+        return
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🙋 Запросить доступ", callback_data="req:send")
+    await message.answer(
+        f"Привет! Ваш Telegram ID: {uid}\nЭтот бот управляется администратором. Если вам нужен доступ, нажмите кнопку ниже.",
+        reply_markup=kb.as_markup(),
+    )
+
+
+@router.message(Command("menu"), Admin())
+async def cmd_menu(message: Message, state: FSMContext, store: SettingsStore, admin_ids: set[int]):
+    await state.clear()
+    await show_main(message, store, is_owner(message, admin_ids), fresh=True)
 
 
 @router.message(Command("id"))
@@ -468,171 +872,443 @@ async def cmd_id(message: Message):
     await message.answer(f"Ваш Telegram ID: {message.from_user.id}")
 
 
-# ---------- админы ----------
+# ================= запрос доступа (для любого) =================
 
-@router.message(Command("help"), Admin())
-async def cmd_help(message: Message):
-    await reply_html(message, HELP)
+@router.callback_query(F.data == "req:send")
+async def cb_request(cb: CallbackQuery, store: SettingsStore, admin_ids: set[int], bot):
+    uid = cb.from_user.id
+    if uid in admin_ids or uid in store.s.managers:
+        await cb.answer("У вас уже есть доступ. Откройте /menu", show_alert=True)
+        return
+    if uid in PENDING:
+        await cb.answer("Запрос уже отправлен. Дождитесь ответа владельца.", show_alert=True)
+        return
+    if not admin_ids:
+        await cb.answer("Владелец бота не настроен.", show_alert=True)
+        return
+    PENDING[uid] = user_label(cb.from_user)
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✅ Дать доступ", callback_data=f"a:ok:{uid}")
+    kb.button(text="❌ Отказать", callback_data=f"a:no:{uid}")
+    kb.adjust(2)
+    sent = 0
+    for owner in admin_ids:
+        try:
+            await bot.send_message(owner, f"🙋 <b>Запрос доступа к боту</b>\n\n{esc(PENDING[uid])}\nID: <code>{uid}</code>",
+                                   parse_mode="HTML", reply_markup=kb.as_markup())
+            sent += 1
+        except Exception:  # noqa: BLE001
+            continue
+    await cb.answer("Запрос отправлен владельцу ✅" if sent else "Не удалось связаться с владельцем", show_alert=True)
 
 
-@router.message(Command("status"), Admin())
-async def cmd_status(message: Message, store: SettingsStore):
+# ================= доступ (только владелец) =================
+
+@router.callback_query(F.data.startswith("a:"), Owner())
+async def cb_access(cb: CallbackQuery, state: FSMContext, store: SettingsStore, admin_ids: set[int], bot):
+    parts = cb.data.split(":")
+    action = parts[1]
     s = store.s
-    lvl = {RED: "🔴 красный", YELLOW: "🟡 жёлтый", NONE: "🟢 тревоги нет"}[s.last_level]
-    text = (
-        "<b>Состояние</b>\n"
-        f"Уровень сейчас: {lvl}\n"
-        f"Канал: <code>{html.escape(s.channel or 'не задан')}</code>\n"
-        f"Район: {html.escape(s.region_name or s.region_query)} (id {s.region_id or '—'})\n"
-        f"Опрос: каждые {s.poll_interval} с\n"
-        f"🔴 красный: {_on_off(s.notify_red)}\n"
-        f"🟡 жёлтый: {_on_off(s.notify_yellow)}\n"
-        f"🟢 отбой: {_on_off(s.notify_clear)}\n"
-        f"Типы: {', '.join(s.alert_types)}"
-    )
-    await reply_html(message, text)
+
+    if action == "add":
+        await state.set_state(Form.access_add)
+        await show(cb, "➕ <b>Добавить помощника</b>\n\nОтправьте его Telegram ID (число). Человек может узнать его, написав этому боту /id.\n\nИли пусть нажмёт «Запросить доступ» в боте, тогда вам придёт кнопка.", cancel_kb("m:access"))
+    elif action in ("ok", "no"):
+        uid = int(parts[2])
+        label = PENDING.pop(uid, None)
+        if action == "ok":
+            if uid not in s.managers and uid not in admin_ids:
+                s.managers.append(uid)
+            s.manager_names[str(uid)] = label or "Помощник"
+            store.save()
+            await show(cb, f"✅ Доступ выдан: {esc(label or uid)}")
+            try:
+                await bot.send_message(uid, "✅ Вам выдан доступ к боту. Откройте панель: /menu")
+            except Exception:  # noqa: BLE001
+                pass
+        else:
+            await show(cb, f"❌ Отказано: {esc(label or uid)}")
+            try:
+                await bot.send_message(uid, "К сожалению, в доступе отказано.")
+            except Exception:  # noqa: BLE001
+                pass
+    elif action == "del":
+        uid = int(parts[2])
+        if uid in s.managers:
+            s.managers.remove(uid)
+        s.manager_names.pop(str(uid), None)
+        store.save()
+        await show(cb, access_text(store, admin_ids), access_kb(store))
+        try:
+            await bot.send_message(uid, "Ваш доступ к боту отключён.")
+        except Exception:  # noqa: BLE001
+            pass
+    await cb.answer()
 
 
-@router.message(Command("check"), Admin())
-async def cmd_check(message: Message, watcher: Watcher):
-    try:
-        await watcher.ensure_region()
-        lvl = await watcher.current()
-    except Exception as e:  # noqa: BLE001
-        await message.answer(f"Ошибка запроса к API: {e}")
+@router.message(Form.access_add, Owner())
+async def got_manager(message: Message, state: FSMContext, store: SettingsStore, admin_ids: set[int]):
+    uid = None
+    origin = getattr(message, "forward_origin", None)
+    sender = getattr(origin, "sender_user", None) if origin is not None else None
+    if sender is not None:
+        uid, label = sender.id, user_label(sender)
+    elif message.text and message.text.strip().lstrip("-").isdigit():
+        uid, label = int(message.text.strip()), "Помощник"
+    if uid is None:
+        await message.answer("Нужно число (Telegram ID). Попробуйте ещё раз или нажмите «Отмена» выше.")
         return
-    names = {RED: "🔴 красный", YELLOW: "🟡 жёлтый", NONE: "🟢 тревоги нет"}
-    extra = f" ({', '.join(lvl.types)}{': ' + lvl.reason if lvl.reason else ''})" if lvl.types else ""
-    await message.answer(f"Сейчас по API: {names[lvl.level]}{extra}")
-
-
-@router.message(Command("setchannel"), Admin())
-async def cmd_setchannel(message: Message, command: CommandObject, store: SettingsStore, bot):
-    arg = (command.args or "").strip()
-    if not arg:
-        await message.answer("Пример: /setchannel @my_channel или /setchannel -1001234567890")
-        return
-    try:
-        chat = await bot.get_chat(arg)
-        member = await bot.get_chat_member(chat.id, bot.id)
-    except Exception as e:  # noqa: BLE001
-        await message.answer(f"Не получилось получить доступ к каналу: {e}\nДобавьте бота в канал администратором.")
-        return
-    if member.status not in ("administrator", "creator"):
-        await message.answer("Бот в канале не администратор. Сделайте его админом с правом публикации.")
-        return
-    store.s.channel = arg
+    await state.clear()
+    if uid not in store.s.managers and uid not in admin_ids:
+        store.s.managers.append(uid)
+    store.s.manager_names[str(uid)] = label
     store.save()
-    await message.answer(f"Канал сохранён: {chat.title or arg} ✅")
+    await message.answer(f"✅ Доступ выдан: {label} ({uid})")
+    await show(message, access_text(store, admin_ids), access_kb(store), fresh=True)
 
 
-@router.message(Command("setregion"), Admin())
-async def cmd_setregion(message: Message, command: CommandObject, watcher: Watcher):
-    arg = (command.args or "").strip()
-    if not arg:
-        await message.answer("Пример: /setregion Ізмаїльський район")
+# ================= навигация =================
+
+@router.callback_query(F.data.startswith("m:"), Admin())
+async def cb_nav(cb: CallbackQuery, state: FSMContext, store: SettingsStore, admin_ids: set[int]):
+    await state.clear()
+    key = cb.data.split(":")[1]
+    owner = is_owner(cb, admin_ids)
+    if key == "main":
+        await show_main(cb, store, owner)
+    elif key in LEVEL_KEYS:
+        await show_level(cb, store, key)
+    elif key == "design":
+        await show(cb, "🎨 <b>Готовые дизайны</b>\n\nВыберите, чтобы посмотреть. Ничего не изменится, пока не нажмёте «Применить».", design_list_kb())
+    elif key == "map":
+        await show(cb, map_text(store), map_kb(store))
+    elif key == "settings":
+        await show(cb, "⚙️ <b>Как часто проверять тревогу</b>\n\nЧем меньше число, тем быстрее сообщение, но больше запросов к сервису. Обычно хватает 20 секунд.", settings_kb(store))
+    elif key == "access":
+        if not owner:
+            await cb.answer("Только для владельца", show_alert=True)
+            return
+        await show(cb, access_text(store, admin_ids), access_kb(store))
+    await cb.answer()
+
+
+# ================= уровень =================
+
+@router.callback_query(F.data.startswith("l:"), Admin())
+async def cb_level(cb: CallbackQuery, state: FSMContext, store: SettingsStore, watcher: Watcher, bot):
+    _, lv, action = cb.data.split(":")[:3]
+    if lv not in LEVEL_KEYS:
+        await cb.answer()
         return
+    c = store.s.levels[lv]
+    first, _, rest = c["text"].partition("\n")
+
+    if action in ("text", "title", "body"):
+        await state.set_state(Form.text)
+        await state.update_data(level=lv, mode=action)
+        if action == "title":
+            head = "Отправьте новый заголовок (первую строку). Нажмите на текст ниже, чтобы скопировать, поправьте и отправьте мне."
+            cur = f"<code>{esc(first)}</code>"
+        elif action == "body":
+            head = "Отправьте новый текст, который идёт под заголовком. Нажмите на текст ниже, чтобы скопировать, поправьте и отправьте мне."
+            cur = f"<pre>{esc(rest)}</pre>" if rest else "(пусто)"
+        else:
+            head = "Отправьте весь текст одним сообщением. Первая строка будет заголовком. Нажмите на текст ниже, чтобы скопировать, поправьте и отправьте мне."
+            cur = f"<pre>{esc(c['text'])}</pre>"
+        await show(cb, (
+            f"✏️ <b>{LV_NAME[lv]}</b>\n\n{head}\n\n{cur}\n\n"
+            "Подстановки, которые заменятся сами:\n" + esc(PLACEHOLDERS)
+        ), cancel_kb(f"m:{lv}"))
+    elif action == "photo":
+        await state.set_state(Form.photo)
+        await state.update_data(level=lv)
+        await show(cb, f"🖼 <b>Фото — {LV_NAME[lv].lower()}</b>\n\nОтправьте мне картинку как фото (не как файл). Она пойдёт вместе с сообщением в канал.", cancel_kb(f"m:{lv}"))
+    elif action == "delphoto":
+        c["photo"] = ""
+        store.save()
+        await show_level(cb, store, lv)
+    elif action == "reset":
+        c.update(copy.deepcopy(DESIGNS["classic"]["levels"][lv]))
+        store.save()
+        await show_level(cb, store, lv)
+    elif action == "toggle":
+        c["enabled"] = not c.get("enabled", True)
+        store.save()
+        await show_level(cb, store, lv)
+    elif action == "fmt":
+        await show(cb, fmt_text(store, lv), fmt_kb(store, lv))
+    elif action == "prev":
+        await send_post(bot, cb.message.chat.id, watcher.format(lv, ("AIR",)), watcher.photo(lv), watcher.button())
+        await show_level(cb, store, lv, fresh=True)
+        await cb.answer("Предпросмотр выше ⬆️")
+        return
+    elif action == "test":
+        if not store.s.channel:
+            await cb.answer("Сначала укажите канал", show_alert=True)
+            return
+        text = watcher.format(lv, ("AIR",)) + "\n\n🧪 <i>Це тестове повідомлення</i>"
+        try:
+            await send_post(bot, store.s.channel, text, watcher.photo(lv), watcher.button())
+        except Exception as e:  # noqa: BLE001
+            await cb.answer(f"Не отправилось: {e}"[:190], show_alert=True)
+            return
+        await cb.answer("Тест отправлен в канал ✅", show_alert=True)
+        return
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("f:"), Admin())
+async def cb_format(cb: CallbackQuery, store: SettingsStore):
+    parts = cb.data.split(":")
+    lv, what = parts[1], parts[2]
+    c = store.s.levels[lv]
+    if what == "t":
+        c["title_fmt"] = parts[3]
+    elif what == "b":
+        c["body_fmt"] = parts[3]
+    elif what == "u":
+        c["upper"] = not c.get("upper", False)
+    store.save()
+    await show(cb, fmt_text(store, lv), fmt_kb(store, lv))
+    await cb.answer()
+
+
+# ================= дизайны, настройки, карта =================
+
+@router.callback_query(F.data.startswith("d:"), Admin())
+async def cb_design(cb: CallbackQuery, store: SettingsStore, admin_ids: set[int]):
+    _, action, key = cb.data.split(":")
+    if key not in DESIGNS:
+        await cb.answer()
+        return
+    if action == "v":
+        await show(cb, design_view_text(store, key), design_view_kb(key))
+    elif action == "a":
+        for lv in LEVEL_KEYS:
+            store.s.levels[lv].update(copy.deepcopy(DESIGNS[key]["levels"][lv]))
+        store.save()
+        await show_main(cb, store, is_owner(cb, admin_ids), prefix=f"✅ Дизайн «{esc(DESIGNS[key]['name'])}» применён.\n\n")
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("s:int:"), Admin())
+async def cb_interval(cb: CallbackQuery, store: SettingsStore):
+    store.s.poll_interval = int(cb.data.split(":")[2])
+    store.save()
+    await show(cb, "⚙️ <b>Как часто проверять тревогу</b>\n\nСохранено ✅", settings_kb(store))
+    await cb.answer()
+
+
+@router.callback_query(F.data.startswith("p:"), Admin())
+async def cb_map(cb: CallbackQuery, state: FSMContext, store: SettingsStore):
+    parts = cb.data.split(":")
+    action = parts[1]
+    m = store.s.map
+    if action == "btn":
+        m["button_on"] = not m["button_on"]
+    elif action == "site":
+        which = parts[2]
+        if which in MAP_SITES:
+            m["button_url"] = MAP_SITES[which][1]
+        else:
+            await state.set_state(Form.map_url)
+            await show(cb, "✍️ Отправьте ссылку на карту, начиная с https://", cancel_kb("m:map"))
+            await cb.answer()
+            return
+    elif action == "btntext":
+        await state.set_state(Form.map_btn)
+        await show(cb, f"✏️ Отправьте новую подпись для кнопки (коротко).\nСейчас: <code>{esc(m['button_text'])}</code>", cancel_kb("m:map"))
+        await cb.answer()
+        return
+    elif action == "img":
+        await state.set_state(Form.map_img)
+        await show(cb, "🖼 Отправьте прямую ссылку на картинку карты (https://… .png или .jpg). Она будет подгружаться заново при каждой отправке.", cancel_kb("m:map"))
+        await cb.answer()
+        return
+    elif action == "delimg":
+        m["image_url"] = ""
+    elif action == "il":
+        lv = parts[2]
+        m["image_levels"][lv] = not m["image_levels"].get(lv)
+    store.save()
+    await show(cb, map_text(store), map_kb(store))
+    await cb.answer()
+
+
+# ================= канал, район, проверка =================
+
+@router.callback_query(F.data.startswith("c:"), Admin())
+async def cb_config(cb: CallbackQuery, state: FSMContext, store: SettingsStore, watcher: Watcher, admin_ids: set[int]):
+    action = cb.data.split(":")[1]
+    if action == "channel":
+        await state.set_state(Form.channel)
+        await show(cb, (
+            "📢 <b>Канал</b>\n\n"
+            "1. Добавьте этого бота в канал администратором (с правом публикации).\n"
+            "2. Затем перешлите мне сюда любое сообщение из канала или напишите его имя, например @my_channel."
+        ), cancel_kb())
+    elif action == "region":
+        s = store.s
+        await show(cb, f"📍 <b>Район</b>\n\nСейчас: {esc(s.region_name or s.region_query)}", region_kb())
+    elif action == "regdef":
+        await apply_region(cb, store, watcher, DEFAULT_REGION, admin_ids)
+        return
+    elif action == "regtype":
+        await state.set_state(Form.region)
+        await show(cb, "📍 Напишите название района по-украински, как на сайте тревог. Например: Ізмаїльський район", cancel_kb())
+    elif action == "check":
+        try:
+            await watcher.ensure_region()
+            lvl = await watcher.current()
+        except Exception as e:  # noqa: BLE001
+            await cb.answer(f"Ошибка запроса: {e}"[:190], show_alert=True)
+            return
+        names = {RED: "🔴 красный", YELLOW: "🟡 жёлтый", NONE: "🟢 тревоги нет"}
+        extra = f"\n{lvl.reason}" if lvl.reason else ""
+        await cb.answer(f"Сейчас: {names[lvl.level]}{extra}"[:190], show_alert=True)
+        return
+    await cb.answer()
+
+
+async def apply_region(event, store: SettingsStore, watcher: Watcher, query: str, admin_ids: set[int]) -> None:
+    is_cb = isinstance(event, CallbackQuery)
+
+    async def say(text: str) -> None:
+        if is_cb:
+            await event.answer(text[:190], show_alert=True)
+        else:
+            await event.answer(text)
+
     try:
-        region = await watcher.resolve_region(arg)
+        region = await watcher.resolve_region(query)
     except Exception as e:  # noqa: BLE001
-        await message.answer(f"Ошибка запроса к API: {e}")
+        await say(f"Ошибка запроса: {e}")
         return
     if region is None:
-        await message.answer("Не нашёл такой район. Название должно быть как в Ukraine Alarm, по-украински.")
+        await say("Не нашёл такой район. Пишите по-украински, как на сайте тревог.")
         return
-    await message.answer(
-        f"Район: {region.name} (id {region.id}, громад: {len(region.community_ids)}) ✅"
-    )
+    await show_main(event, store, is_owner(event, admin_ids), fresh=not is_cb, prefix=f"✅ Район: {esc(region.name)}\n\n")
+    if is_cb:
+        await event.answer()
 
 
-def _template_setter(attr: str, label: str):
-    async def handler(message: Message, command: CommandObject, store: SettingsStore):
-        text = (command.args or "").strip()
-        if not text:
-            await message.answer(f"Напишите текст после команды, можно в несколько строк.\nПодстановки: {{region}} {{type}} {{level}} {{emoji}} {{time}} {{date}}")
-            return
-        setattr(store.s, attr, text)
+# ================= ввод от пользователя =================
+
+@router.message(Form.text, F.text, Admin())
+async def got_text(message: Message, state: FSMContext, store: SettingsStore):
+    data = await state.get_data()
+    lv, mode = data.get("level"), data.get("mode", "text")
+    await state.clear()
+    if lv not in LEVEL_KEYS:
+        return
+    c = store.s.levels[lv]
+    first, _, rest = c["text"].partition("\n")
+    new = message.text.strip()
+    if mode == "title":
+        c["text"] = new.replace("\n", " ") + ("\n" + rest if rest else "")
+    elif mode == "body":
+        c["text"] = first + ("\n" + new if new else "")
+    else:
+        c["text"] = new
+    store.save()
+    await show_level(message, store, lv, fresh=True)
+
+
+@router.message(Form.photo, F.photo, Admin())
+async def got_photo(message: Message, state: FSMContext, store: SettingsStore):
+    lv = (await state.get_data()).get("level")
+    await state.clear()
+    if lv in LEVEL_KEYS:
+        store.s.levels[lv]["photo"] = message.photo[-1].file_id
         store.save()
-        await message.answer(f"Шаблон «{label}» сохранён ✅ Посмотреть: /preview")
-    return handler
+        await show_level(message, store, lv, fresh=True)
 
 
-router.message.register(_template_setter("tpl_red", "красный"), Command("setred"), Admin())
-router.message.register(_template_setter("tpl_yellow", "жёлтый"), Command("setyellow"), Admin())
-router.message.register(_template_setter("tpl_clear", "отбой"), Command("setclear"), Admin())
+@router.message(Form.photo, Admin())
+async def need_photo(message: Message):
+    await message.answer("Нужно отправить именно фото (не файл). Попробуйте ещё раз или нажмите «Отмена» выше.")
 
 
-@router.message(Command("resettemplates"), Admin())
-async def cmd_reset(message: Message, store: SettingsStore):
-    store.s.tpl_red, store.s.tpl_yellow, store.s.tpl_clear = DEFAULT_TPL_RED, DEFAULT_TPL_YELLOW, DEFAULT_TPL_CLEAR
-    store.save()
-    await message.answer("Шаблоны сброшены ✅")
+def _valid_url(text: str | None) -> bool:
+    return bool(text) and text.strip().startswith(("https://", "http://")) and " " not in text.strip()
 
 
-@router.message(Command("preview"), Admin())
-async def cmd_preview(message: Message, command: CommandObject, watcher: Watcher):
-    which = (command.args or "red").strip().lower()
-    if which not in SAMPLE:
-        await message.answer("Укажите: red, yellow или clear")
+@router.message(Form.map_url, Admin())
+async def got_map_url(message: Message, state: FSMContext, store: SettingsStore):
+    if not _valid_url(message.text):
+        await message.answer("Нужна ссылка, начинающаяся с https://. Попробуйте ещё раз или нажмите «Отмена» выше.")
         return
-    level, types = SAMPLE[which]
-    await reply_html(message, watcher.format(level, types))
+    await state.clear()
+    store.s.map["button_url"] = message.text.strip()
+    store.save()
+    await show(message, map_text(store), map_kb(store), fresh=True)
 
 
-@router.message(Command("test"), Admin())
-async def cmd_test(message: Message, store: SettingsStore, watcher: Watcher):
-    if not store.s.channel:
-        await message.answer("Сначала задайте канал: /setchannel @канал")
+@router.message(Form.map_img, Admin())
+async def got_map_img(message: Message, state: FSMContext, store: SettingsStore):
+    if not _valid_url(message.text):
+        await message.answer("Нужна ссылка, начинающаяся с https://. Попробуйте ещё раз или нажмите «Отмена» выше.")
+        return
+    await state.clear()
+    store.s.map["image_url"] = message.text.strip()
+    store.save()
+    await show(message, map_text(store), map_kb(store), fresh=True)
+
+
+@router.message(Form.map_btn, F.text, Admin())
+async def got_map_btn(message: Message, state: FSMContext, store: SettingsStore):
+    await state.clear()
+    store.s.map["button_text"] = message.text.strip()[:60]
+    store.save()
+    await show(message, map_text(store), map_kb(store), fresh=True)
+
+
+@router.message(Form.channel, Admin())
+async def got_channel(message: Message, state: FSMContext, store: SettingsStore, admin_ids: set[int], bot):
+    ref = None
+    origin = getattr(message, "forward_origin", None)
+    if origin is not None and getattr(origin, "chat", None) is not None:
+        ref = origin.chat.id
+    elif message.text:
+        ref = message.text.strip()
+    if ref is None:
+        await message.answer("Перешлите сообщение из канала или напишите его имя, например @my_channel.")
         return
     try:
-        await watcher.send(store.s.channel, "🧪 <i>Тест</i>\n" + watcher.format(RED, ("AIR",)))
+        chat = await bot.get_chat(ref)
+        member = await bot.get_chat_member(chat.id, bot.id)
     except Exception as e:  # noqa: BLE001
-        await message.answer(f"Не отправилось: {e}")
+        await message.answer(f"Не получилось получить доступ к каналу: {e}\nДобавьте бота в канал администратором и попробуйте ещё раз.")
         return
-    await message.answer("Тестовое сообщение отправлено в канал ✅")
-
-
-@router.message(Command("toggle"), Admin())
-async def cmd_toggle(message: Message, command: CommandObject, store: SettingsStore):
-    which = (command.args or "").strip().lower()
-    attr = {"red": "notify_red", "yellow": "notify_yellow", "clear": "notify_clear"}.get(which)
-    if not attr:
-        await message.answer("Укажите: red, yellow или clear")
+    if member.status not in ("administrator", "creator"):
+        await message.answer("Бот в канале не администратор. Сделайте его админом с правом публикации и попробуйте ещё раз.")
         return
-    setattr(store.s, attr, not getattr(store.s, attr))
+    store.s.channel = f"@{chat.username}" if chat.username else str(chat.id)
     store.save()
-    await message.answer(f"{which}: {_on_off(getattr(store.s, attr))}")
+    await state.clear()
+    await show_main(message, store, is_owner(message, admin_ids), fresh=True, prefix=f"✅ Канал сохранён: {esc(chat.title or store.s.channel)}\n\n")
 
 
-@router.message(Command("types"), Admin())
-async def cmd_types(message: Message, command: CommandObject, store: SettingsStore):
-    items = [t.strip().upper() for t in (command.args or "").split(",") if t.strip()]
-    if not items or any(t not in ALL_TYPES for t in items):
-        await message.answer("Допустимо: " + ", ".join(ALL_TYPES) + "\nПример: /types AIR,ARTILLERY")
-        return
-    store.s.alert_types = items
-    store.save()
-    await message.answer("Типы тревог: " + ", ".join(items) + " ✅")
+@router.message(Form.region, F.text, Admin())
+async def got_region(message: Message, state: FSMContext, store: SettingsStore, watcher: Watcher, admin_ids: set[int]):
+    await state.clear()
+    await apply_region(message, store, watcher, message.text.strip(), admin_ids)
 
 
-@router.message(Command("setinterval"), Admin())
-async def cmd_interval(message: Message, command: CommandObject, store: SettingsStore):
-    try:
-        value = int((command.args or "").strip())
-    except ValueError:
-        value = 0
-    if value < 10:
-        await message.answer("Укажите число секунд, не меньше 10. Пример: /setinterval 20")
-        return
-    store.s.poll_interval = value
-    store.save()
-    await message.answer(f"Опрос каждые {value} с ✅")
+# ================= запасные обработчики =================
+
+@router.callback_query()
+async def cb_denied(cb: CallbackQuery):
+    await cb.answer("Нет доступа", show_alert=True)
 
 
-# последним: любая неизвестная команда или команда без доступа
 @router.message(F.text.startswith("/"))
-async def fallback(message: Message):
-    await message.answer("Неизвестная команда или нет доступа. Список: /help (для админов)")
+async def fallback(message: Message, store: SettingsStore, admin_ids: set[int]):
+    uid = message.from_user.id
+    if uid in admin_ids or uid in store.s.managers:
+        await message.answer("Откройте панель управления: /menu")
+    else:
+        await message.answer("У вас пока нет доступа. Нажмите /start, чтобы запросить его у владельца.")
 
 
 # ============ main ============
@@ -644,29 +1320,13 @@ from pathlib import Path
 
 import aiohttp
 from aiogram import Bot, Dispatcher
-from aiogram.exceptions import TelegramBadRequest
 from aiogram.types import BotCommand
 from dotenv import load_dotenv
 
 
 log = logging.getLogger("alertbot")
 
-COMMANDS = [
-    ("help", "Список команд"),
-    ("status", "Текущие настройки"),
-    ("check", "Проверить тревогу сейчас"),
-    ("setchannel", "Задать канал"),
-    ("setregion", "Задать район"),
-    ("setred", "Шаблон красного уровня"),
-    ("setyellow", "Шаблон жёлтого уровня"),
-    ("setclear", "Шаблон отбоя"),
-    ("preview", "Посмотреть сообщение"),
-    ("test", "Тест в канал"),
-    ("toggle", "Вкл/выкл уведомления"),
-    ("types", "Типы тревог"),
-    ("setinterval", "Частота опроса"),
-    ("id", "Мой Telegram ID"),
-]
+COMMANDS = [("menu", "Открыть панель управления"), ("id", "Мой Telegram ID")]
 
 
 async def amain() -> None:
@@ -679,7 +1339,7 @@ async def amain() -> None:
         raise SystemExit("Заполните BOT_TOKEN")
     admin_ids = {int(x) for x in os.environ.get("ADMIN_IDS", "").replace(" ", "").split(",") if x}
     if not admin_ids:
-        log.warning("ADMIN_IDS пуст: команды управления никому не доступны. Напишите боту /id и добавьте свой ID.")
+        log.warning("ADMIN_IDS пуст: владельца нет, панель никому не доступна. Напишите боту /id и впишите свой ID в ADMIN_IDS.")
 
     store = SettingsStore(Path(os.environ.get("DATA_DIR", "./data")) / "settings.json")
     bot = Bot(token)
@@ -688,12 +1348,8 @@ async def amain() -> None:
         client = AlarmClient(session, api_key)
         log.info("Источник данных: %s", client.source)
 
-        async def send(channel: str, text: str) -> None:
-            try:
-                await bot.send_message(channel, text, parse_mode="HTML", disable_web_page_preview=True)
-            except TelegramBadRequest:
-                # если в шаблоне сломан HTML — шлём как обычный текст
-                await bot.send_message(channel, text, parse_mode=None)
+        async def send(channel: str, text: str, photo: str = "", button=None) -> None:
+            await send_post(bot, channel, text, photo, button)
 
         watcher = Watcher(store, client.region_alerts, send, client.regions)
 
